@@ -1,0 +1,38 @@
+---
+# Regeln, nach denen Prozesse mit offenem TCP-Port als Scrape-Ziel gelten.
+# Verglichen wird der Dateiname des Programms (argv[0] ohne Pfad), nicht der
+# auf 15 Zeichen gekürzte Kernel-Prozessname. Die erste passende Regel gewinnt.
+#
+#   name:        Bezeichnung der Regel (nur zur Anzeige)
+#   match:       regulärer Ausdruck gegen den Programmnamen
+#   job:         Prometheus-Jobname; "{exe}" wird durch den normalisierten
+#                Programmnamen ersetzt (prometheus-node-exporter -> node_exporter)
+#   probe_paths: Pfade, die nacheinander per HTTP geprüft werden. Der erste
+#                Pfad, der Prometheus-Metriken liefert, wird übernommen.
+scrape_process_rules:
+  - name: java
+    match: '^java$'
+    job: java
+    probe_paths:
+      - /actuator/prometheus   # Spring Boot
+      - /q/metrics             # Quarkus
+      - /metrics               # JMX-Exporter-Agent, Micronaut, Dropwizard
+  - name: exporter
+    match: 'exporter'
+    job: '{exe}'
+    probe_paths:
+      - /metrics
+
+# Ports per HTTP prüfen und nur Ports mit Metrik-Endpunkt aufnehmen.
+# Mit false wird jeder Port eines passenden Prozesses mit dem ersten
+# probe_path übernommen (Java-Prozesse liefern dann auch JMX-, Debug- und
+# Anwendungsports).
+scrape_probe: true
+scrape_probe_timeout: 3
+
+# Ports, die nur auf Loopback (127.0.0.0/8, ::1) lauschen, sind für einen
+# entfernten Prometheus nicht erreichbar und werden standardmäßig übersprungen.
+scrape_include_loopback: false
+
+# Ports, die nie aufgenommen werden (pro Host oder Gruppe überschreibbar).
+scrape_exclude_ports: []

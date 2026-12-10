@@ -1,0 +1,150 @@
+---
+- name: Belegte Ports von Java-Prozessen und Exportern ermitteln
+  hosts: "{{ scrape_hosts | default('all') }}"
+  gather_facts: false
+
+  tasks:
+    # Ohne root zeigt ss die Prozessspalte nur für eigene Prozesse an.
+    - name: Lauschende TCP-Ports einlesen
+      ansible.builtin.command:
+        argv: [ss, -ltnp]
+      register: _scrape_ss
+      changed_when: false
+      check_mode: false
+
+    # Zeile: LISTEN 0 4096 [::]:9100 [::]:* users:(("node_exporter",pid=812,fd=3))
+    - name: Sockets mit Prozess-ID auslesen
+      ansible.builtin.set_fact:
+        _scrape_sockets: "{{ _scrape_sockets | default([]) + [_socket] }}"
+      loop: >-
+        {{ _scrape_ss.stdout
+           | regex_findall('^LISTEN\s+\d+\s+\d+\s+(\S+):(\d+)\s+\S+\s+users:\(\("[^"]*",pid=(\d+)', multiline=true) }}
+      loop_control:
+        label: "{{ item.0 }}:{{ item.1 }} pid {{ item.2 }}"
+      vars:
+        _socket:
+          address: "{{ item.0 | regex_replace('^\\[|\\]$', '') | regex_replace('%.*$', '') }}"
+          port: "{{ item.1 | int }}"
+          pid: "{{ item.2 | int }}"
+
+    # "ps x" listet nur Prozesse des angemeldeten Users. Sockets fremder
+    # Prozesse finden darüber keine Kommandozeile und fallen später heraus,
+    # auch wenn das Playbook als root läuft.
+    - name: Kommandozeilen der eigenen Prozesse lesen
+      ansible.builtin.command:
+        argv: [ps, x, -ww, -o, "pid=,args="]
+      register: _scrape_ps
+      changed_when: false
+      check_mode: false
+
+    - name: Kommandozeilen nach PID ablegen
+      ansible.builtin.set_fact:
+        _scrape_cmdline: >-
+          {{ dict(_lines | map('split') | map('first') | map('int')
+                  | zip(_lines | map('regex_replace', '^\d+\s+', ''))) }}
+      vars:
+        _lines: "{{ _scrape_ps.stdout_lines | map('trim') | select | list }}"
+
+    # Kreuzprodukt aus Sockets und Regeln; pro Port gewinnt später die erste
+    # passende Regel.
+    - name: Sockets den Regeln zuordnen
+      ansible.builtin.set_fact:
+        _scrape_candidates: "{{ (_scrape_candidates | default([])) + [_candidate] }}"
+      loop: "{{ _scrape_sockets | default([]) | selectattr('pid', 'in', _scrape_cmdline.keys() | list) | product(scrape_process_rules) | list }}"
+      loop_control:
+        label: "{{ item.0.port }} {{ _exe }} -> {{ item.1.name }}"
+      vars:
+        _args: "{{ _scrape_cmdline[item.0.pid] }}"
+        _exe: "{{ _args.split(' ') | first | basename }}"
+        _exe_norm: "{{ _exe | regex_replace('^prometheus-', '') | replace('-', '_') }}"
+        _loopback: "{{ item.0.address is regex('^(127\\.|::1$|::ffff:127\\.)') }}"
+        _probe_host: >-
+          {{ '127.0.0.1' if item.0.address in ['0.0.0.0', '*', '']
+             else '[::1]' if item.0.address == '::'
+             else '[' ~ item.0.address ~ ']' if ':' in item.0.address
+             else item.0.address }}
+        _app: >-
+          {{ _args | regex_search('-Dspring\.application\.name=(\S+)', '\1') | default([], true) | first
+             | default(_args | regex_search('-jar\s+(\S+)', '\1') | default([], true) | first
+                             | default('', true) | basename | regex_replace('(-[0-9][^/]*)?\.jar$', ''), true)
+             | default(_args | regex_search('(?<=\s)(?!\S*\.jar(\s|$))([A-Za-z_$][\w$]*(\.[A-Za-z_$][\w$]*)+)(?=\s|$)')
+                       | default('', true), true) }}
+        _candidate:
+          port: "{{ item.0.port }}"
+          pid: "{{ item.0.pid }}"
+          exe: "{{ _exe }}"
+          rule: "{{ item.1.name }}"
+          job: "{{ item.1.job | replace('{exe}', _exe_norm) }}"
+          app: "{{ _app if item.1.name == 'java' else '' }}"
+          probe_host: "{{ _probe_host }}"
+          probe_paths: "{{ item.1.probe_paths }}"
+      when:
+        - _exe is regex(item.1.match)
+        - item.0.port not in scrape_exclude_ports
+        - scrape_include_loopback or not _loopback
+
+    - name: Doppelte Einträge entfernen (IPv4/IPv6, mehrere Regeln)
+      ansible.builtin.set_fact:
+        _scrape_candidates: "{{ _scrape_candidates | default([]) | unique(attribute='port') | list }}"
+
+    - name: Metrik-Endpunkte prüfen
+      ansible.builtin.uri:
+        url: "http://{{ item.0.probe_host }}:{{ item.0.port }}{{ item.1 }}"
+        return_content: true
+        timeout: "{{ scrape_probe_timeout }}"
+        status_code: [200]
+      register: _scrape_probe
+      failed_when: false
+      check_mode: false
+      loop: "{{ _scrape_candidates | subelements('probe_paths') }}"
+      loop_control:
+        label: "{{ item.0.exe }} :{{ item.0.port }}{{ item.1 }}"
+      when: scrape_probe | bool
+
+    - name: Scrape-Ziele festlegen
+      ansible.builtin.set_fact:
+        scrape_targets: "{{ scrape_targets | default([]) + [_target] }}"
+      loop: "{{ _scrape_candidates }}"
+      loop_control:
+        label: "{{ item.job }} :{{ item.port }}{{ _path }}"
+      vars:
+        _hits: >-
+          {{ _scrape_probe.results | default([])
+             | selectattr('status', 'defined') | selectattr('status', 'eq', 200)
+             | selectattr('item.0.port', 'eq', item.port)
+             | selectattr('content', 'search', '^# (TYPE|HELP) ', multiline=true)
+             | map(attribute='item.1') | list }}
+        _path: "{{ (_hits if scrape_probe | bool else item.probe_paths) | first | default('-') }}"
+        _target:
+          job: "{{ item.job }}"
+          port: "{{ item.port }}"
+          metrics_path: "{{ _path }}"
+          app: "{{ item.app }}"
+      when: not (scrape_probe | bool) or _hits | length > 0
+
+    - name: Gefundene Ziele anzeigen
+      ansible.builtin.debug:
+        msg: "{{ scrape_targets | default([]) | map(attribute='job') | zip(scrape_targets | default([]) | map(attribute='port'), scrape_targets | default([]) | map(attribute='metrics_path')) | map('join', ' ') | list }}"
+
+- name: Prometheus-Scrape-Config erzeugen
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    scrape_config_dest: "{{ playbook_dir }}/output/scrape_configs.yml"
+    scrape_interval: ""
+    # Hosts mit Ergebnis aus dem ersten Play (nicht erreichbare fallen heraus)
+    _scrape_hosts: >-
+      {{ groups['all'] | select('in', hostvars) | map('extract', hostvars)
+         | selectattr('scrape_targets', 'defined') | map(attribute='inventory_hostname') | list }}
+
+  tasks:
+    - name: Scrape-Config schreiben
+      ansible.builtin.template:
+        src: templates/scrape_configs.yml.j2
+        dest: "{{ scrape_config_dest }}"
+        mode: "0644"
+
+    - name: Ergebnis
+      ansible.builtin.debug:
+        msg: "{{ scrape_config_dest }} geschrieben ({{ _scrape_hosts | length }} Hosts)"

@@ -1,0 +1,28 @@
+{#- Alle Ziele aller Hosts flach sammeln -#}
+{%- set ns = namespace(targets=[]) -%}
+{%- for h in _scrape_hosts | sort -%}
+{%-   set hv = hostvars[h] -%}
+{%-   set addr = hv.scrape_address | default(hv.ansible_host | default(h)) -%}
+{%-   for t in hv.scrape_targets -%}
+{%-     set ns.targets = ns.targets + [t | combine({'host': h, 'address': addr})] -%}
+{%-   endfor -%}
+{%- endfor -%}
+{#- Pro Job einen Eintrag; metrics_path auf Job-Ebene, wenn alle Ziele gleich sind -#}
+{%- set ns2 = namespace(jobs=[]) -%}
+{%- for job, targets in ns.targets | groupby('job') -%}
+{%-   set paths = targets | map(attribute='metrics_path') | unique | list -%}
+{%-   set ns3 = namespace(static=[]) -%}
+{%-   for t in targets | sort(attribute='host,port') -%}
+{%-     set labels = {'host': t.host} -%}
+{%-     if t.app -%}{%- set labels = labels | combine({'app': t.app}) -%}{%- endif -%}
+{%-     if paths | length > 1 -%}{%- set labels = labels | combine({'__metrics_path__': t.metrics_path}) -%}{%- endif -%}
+{%-     set ns3.static = ns3.static + [{'targets': [t.address ~ ':' ~ t.port], 'labels': labels}] -%}
+{%-   endfor -%}
+{%-   set entry = {'job_name': job} -%}
+{%-   if scrape_interval -%}{%- set entry = entry | combine({'scrape_interval': scrape_interval}) -%}{%- endif -%}
+{%-   if paths | length == 1 -%}{%- set entry = entry | combine({'metrics_path': paths[0]}) -%}{%- endif -%}
+{%-   set ns2.jobs = ns2.jobs + [entry | combine({'static_configs': ns3.static})] -%}
+{%- endfor -%}
+# {{ ansible_managed }}
+# Erzeugt von scrape-config.yml aus {{ _scrape_hosts | length }} Hosts.
+{{ {'scrape_configs': ns2.jobs} | to_nice_yaml(indent=2, sort_keys=false) }}
